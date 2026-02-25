@@ -33,8 +33,9 @@ without requiring login.
 
 import re as _re_dt
 import shutil
+import traceback
 import uuid
-from datetime import datetime
+from datetime import date as _date_cls, datetime, timedelta as _timedelta
 from io import StringIO
 from pathlib import Path
 import sys
@@ -246,10 +247,20 @@ def _split_date_time(raw: str) -> "tuple[str, str | None]":
 
     Examples
     --------
-    "2026-04-15 9:00am"  → ("2026-04-15", "9:00 AM")
-    "April 15 at 2pm"    → ("April 15 at", "2:00 PM")   ← trailing words stripped
-    "April 15"           → ("April 15", None)
+    "2026-04-15T11:00:00" → ("2026-04-15", "11:00 AM")
+    "2026-04-15 9:00am"   → ("2026-04-15", "9:00 AM")
+    "April 15 at 2pm"     → ("April 15 at", "2:00 PM")   ← trailing words stripped
+    "April 15"            → ("April 15", None)
     """
+    # Handle ISO datetime "YYYY-MM-DDTHH:MM[:SS]" (LLM sometimes outputs this)
+    iso_m = _re_dt.match(r'^(\d{4}-\d{2}-\d{2})[T ](\d{1,2}):(\d{2})(?::\d{2})?$', raw.strip())
+    if iso_m:
+        date_part = iso_m.group(1)
+        h, mn = int(iso_m.group(2)), int(iso_m.group(3))
+        period = "PM" if h >= 12 else "AM"
+        h12 = h % 12 or 12
+        return date_part, f"{h12}:{mn:02d} {period}"
+
     m = _re_dt.search(
         r'(\d{1,2}:\d{2}\s*(?:am|pm)|\b\d{1,2}\s*(?:am|pm)\b)',
         raw, _re_dt.IGNORECASE,
@@ -268,6 +279,61 @@ def _split_date_time(raw: str) -> "tuple[str, str | None]":
     if ':' not in time_norm:
         time_norm = time_norm.replace(' AM', ':00 AM').replace(' PM', ':00 PM')
     return date_part, time_norm
+
+
+# ---------------------------------------------------------------------------
+# Date extraction helper
+# ---------------------------------------------------------------------------
+
+_MONTH_ABBR_MAP = {
+    "january": 1, "february": 2, "march": 3, "april": 4,
+    "may": 5, "june": 6, "july": 7, "august": 8,
+    "september": 9, "october": 10, "november": 11, "december": 12,
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4,
+    "jun": 6, "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+
+def _extract_confirmed_date(text: str) -> str:
+    """
+    Extract the first date (+ optional time) mentioned in free-form staff text.
+    Returns a string suitable for ``action_result["new_date"]``, or ``""`` if
+    no date is found.
+
+    Examples
+    --------
+    "we only available at April 24 10:00Am"     → "2026-04-24 10:00Am"
+    "confirmed: 2026-04-24 at 10:00 AM"         → "2026-04-24 10:00 AM"
+    "April 24"                                  → "2026-04-24"
+    """
+    if not text:
+        return ""
+    # 1. ISO date YYYY-MM-DD [optional time]
+    m = _re_dt.search(
+        r'\b(\d{4}-\d{2}-\d{2})'
+        r'(?:[\s,Tt]+(\d{1,2}:\d{2}\s*(?:am|pm)?))?\b',
+        text, _re_dt.IGNORECASE,
+    )
+    if m:
+        return (m.group(1) + (" " + m.group(2) if m.group(2) else "")).strip()
+
+    # 2. "Month Day [Year] [at] [time]" — e.g. "April 24 10:00Am" or "April 24"
+    m = _re_dt.search(
+        r'\b(January|February|March|April|May|June|July|August|September|'
+        r'October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)'
+        r'\s+(\d{1,2})'
+        r'(?:\s*,?\s*(\d{4}))?'
+        r'(?:\s+(?:at\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm)))?\b',
+        text, _re_dt.IGNORECASE,
+    )
+    if m:
+        month_num = _MONTH_ABBR_MAP.get(m.group(1).lower(), 0)
+        day       = int(m.group(2))
+        year      = int(m.group(3)) if m.group(3) else _date_cls.today().year
+        if 1 <= month_num <= 12 and 1 <= day <= 31:
+            iso = f"{year}-{month_num:02d}-{day:02d}"
+            time_str = m.group(4) or ""
+            return (iso + (" " + time_str if time_str else "")).strip()
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -338,6 +404,14 @@ def _resume(run_id: str, action: str, edited: str) -> tuple[str, str]:
     decision = {"action": action}
     if action == "edit" and edited.strip():
         decision["edited_response"] = edited.strip()
+    elif action == "approve" and entry.get("last", {}).get("draft_regenerated"):
+        # The reviewer regenerated the draft via key info; the MemorySaver
+        # checkpoint still holds the original draft_response.  Forward the
+        # regenerated version as an edited approval so human_review_node
+        # uses it instead of the stale checkpoint value.
+        regenerated = entry["last"].get("draft_response", "")
+        if regenerated:
+            decision = {"action": "edit", "edited_response": regenerated}
 
     with _Capture() as cap:
         last = {}
@@ -354,6 +428,189 @@ def _resume(run_id: str, action: str, edited: str) -> tuple[str, str]:
         f"{cap.value()}"
     )
     return trace_update, last.get("final_response", "")
+
+
+def _compute_available_dates(notes: str, ref_date: _date_cls) -> list:
+    """
+    Parse day-of-week mentions from staff notes and return specific upcoming
+    dates for those days (next 5 occurrences per mentioned day, starting tomorrow).
+
+    E.g. notes = "Available Monday and Friday next month"
+         → [2026-03-02 (Mon), 2026-03-06 (Fri), 2026-03-09 (Mon), ...]
+    """
+    DAY_NAMES = {
+        "monday": 0, "tuesday": 1, "wednesday": 2,
+        "thursday": 3, "friday": 4, "saturday": 5, "sunday": 6,
+    }
+    notes_lower = notes.lower()
+    target_days = [num for name, num in DAY_NAMES.items() if name in notes_lower]
+    if not target_days:
+        return []
+
+    slots: list = []
+    start = ref_date + _timedelta(days=1)       # never suggest today itself
+    for day_num in target_days:
+        current = start
+        for _ in range(5):
+            days_ahead = (day_num - current.weekday()) % 7
+            if days_ahead == 0:
+                days_ahead = 7
+            next_dt = current + _timedelta(days=days_ahead)
+            slots.append(next_dt)
+            current = next_dt + _timedelta(days=1)
+
+    return sorted(set(slots))
+
+
+def _regenerate_draft(run_id: str, key_info: str) -> "tuple[str, str]":
+    """
+    Call the LLM to produce a new email draft using the full appointment context
+    plus key information entered by the reviewer (treated as hard constraints).
+    Updates the registry so a subsequent Approve uses the regenerated draft.
+    """
+    key_info = (key_info or "").strip()
+    entry = _registry.get(run_id, {})
+    if not entry:
+        return "", ""
+
+    last          = entry.get("last", {})
+    original      = last.get("draft_response", "")
+    patient_name  = (last.get("patient_name") or "the patient")
+    intent        = last.get("intent", "")
+    user_message  = last.get("user_message", "")
+    action_result = last.get("action_result") or {}
+
+    if not key_info:
+        return original, ""
+
+    from langchain_core.messages import HumanMessage, SystemMessage
+    from src.middleware.fallback import ModelFallbackMiddleware
+
+    # Build a structured appointment context block from action_result
+    apt_context_lines = []
+    if action_result.get("success"):
+        scope = action_result.get("scope", "")
+        if scope == "single_item":
+            apt_context_lines += [
+                f"  Appointment ID : {action_result.get('appointment_id', '')}",
+                f"  Item ID        : {action_result.get('item_id', '')}",
+                f"  Procedure      : {action_result.get('appointment_type', '')}",
+                f"  Description    : {action_result.get('description', '')}",
+                f"  Original date  : {action_result.get('old_date', '')} at {action_result.get('old_time', '')}",
+                f"  Proposed date  : {action_result.get('new_date', '')}",
+                f"  Doctor         : {action_result.get('doctor', '')}",
+                f"  Location       : {action_result.get('location', '')}",
+            ]
+        elif scope == "whole_appointment":
+            apt_context_lines += [
+                f"  Appointment ID : {action_result.get('appointment_id', '')}",
+                f"  Items          : {action_result.get('items_summary', '')}",
+                f"  Original date  : {action_result.get('old_date', '')}",
+                f"  Proposed date  : {action_result.get('new_date', '')}",
+            ]
+        elif intent == "cancel":
+            # cancel result (single_item or whole_appointment already handled above)
+            apt_context_lines += [
+                f"  Appointment ID : {action_result.get('appointment_id', '')}",
+                f"  Date           : {action_result.get('date', '')}",
+                f"  Time           : {action_result.get('time', '')}",
+                f"  Doctor         : {action_result.get('doctor', '')}",
+            ]
+    apt_context = "\n".join(apt_context_lines) if apt_context_lines else "  (not available)"
+
+    # ── Slot validation ────────────────────────────────────────────────────
+    # If staff mentions specific days of week, calculate concrete dates and
+    # check whether the patient's requested date falls on an available day.
+    today = _date_cls.today()
+    available_slots = _compute_available_dates(key_info, today)
+
+    slot_context = ""
+    if available_slots:
+        slots_str = "\n    ".join(d.strftime("%Y-%m-%d (%A)") for d in available_slots)
+        slot_context = f"\nAVAILABLE SLOT DATES (computed from staff notes):\n    {slots_str}"
+
+        # Try to parse the patient's preferred_date for day-of-week validation
+        preferred_raw = (last.get("preferred_date") or "").strip()
+        patient_date = None
+        for fmt in ("%Y-%m-%d", "%Y.%m.%d", "%m/%d/%Y", "%B %d, %Y", "%b %d, %Y"):
+            try:
+                patient_date = datetime.strptime(preferred_raw, fmt).date()
+                break
+            except ValueError:
+                pass
+
+        avail_weekdays = {d.weekday() for d in available_slots}   # set of int
+        if patient_date:
+            if patient_date.weekday() in avail_weekdays:
+                slot_context += (
+                    f"\n\nVALIDATION: Patient's requested date "
+                    f"{patient_date.strftime('%Y-%m-%d (%A)')} falls on an available day. "
+                    f"Confirm this date in the email."
+                )
+            else:
+                avail_day_names = sorted({d.strftime('%A') for d in available_slots})
+                slot_context += (
+                    f"\n\nVALIDATION: Patient's requested date "
+                    f"{patient_date.strftime('%Y-%m-%d (%A)')} does NOT fall on an "
+                    f"available day ({', '.join(avail_day_names)}). "
+                    f"Do NOT confirm that date. Instead, offer the specific available "
+                    f"dates listed above."
+                )
+
+    system = """\
+You are a professional medical appointment coordinator at Halifax Medical Centre.
+Your task is to write a warm, clear, and concise patient-facing email draft.
+
+RULES — follow these exactly:
+1. The "Staff Review Notes" below are AUTHORITATIVE HARD CONSTRAINTS.
+   They represent the actual availability, policy, or decision made by staff.
+   You MUST incorporate every piece of information in the notes into the email —
+   do NOT override, omit, or contradict them.
+2. If AVAILABLE SLOT DATES are provided, use those specific dates in the email
+   (not vague day names). If VALIDATION says the patient's date is invalid,
+   do NOT confirm it — offer the listed specific dates instead.
+3. Use the Appointment Context to personalise the email (correct names, procedures).
+4. Keep the email under 180 words.
+5. Use a warm, professional tone appropriate for a medical centre.
+6. Do NOT invent dates, doctors, or details not present in the notes or context.
+"""
+
+    human = (
+        f"PATIENT'S ORIGINAL REQUEST:\n{user_message}\n\n"
+        f"INTENT: {intent}\n\n"
+        f"APPOINTMENT CONTEXT:\n{apt_context}\n\n"
+        f"ORIGINAL AI DRAFT:\n{original}\n\n"
+        f"STAFF REVIEW NOTES (hard constraints — incorporate verbatim):\n{key_info}"
+        f"{slot_context}\n\n"
+        f"Write a new polished patient email to {patient_name} that reflects "
+        f"the Staff Review Notes exactly."
+    )
+
+    llm = ModelFallbackMiddleware()
+    try:
+        response = llm.invoke([SystemMessage(content=system), HumanMessage(content=human)])
+        new_draft = response.content.strip()
+    except Exception:
+        new_draft = original
+
+    # Persist so Approve / Confirm-Edit uses the regenerated draft.
+    # Also set a flag so _resume knows to forward the new draft to the
+    # workflow (the MemorySaver checkpoint still holds the original draft).
+    if new_draft:
+        _registry[run_id]["last"]["draft_response"] = new_draft
+        _registry[run_id]["last"]["draft_regenerated"] = True
+
+        # If the staff entered a specific confirmed date in key_info, persist it
+        # at the ENTRY level (not inside "last") so it survives the _resume()
+        # call that overwrites "last" with the final checkpoint state.
+        # _apply_to_session reads this key to use the staff-confirmed date.
+        if action_result.get("success") and key_info:
+            confirmed = _extract_confirmed_date(key_info)
+            if confirmed:
+                _registry[run_id]["confirmed_new_date"] = confirmed
+                print(f"  [_regenerate_draft] Confirmed date extracted from key_info: {confirmed!r}")
+
+    return new_draft, ""  # second value clears key_info_box
 
 
 # ---------------------------------------------------------------------------
@@ -380,6 +637,7 @@ def build_ui():
         trace_state             = gr.State("")
         logged_in_patient_state = gr.State("")   # "" = not logged in
         pending_msg_state       = gr.State("")   # message stored while awaiting login
+        patient_context_state   = gr.State("")   # accumulated health-conversation context
 
         # ── Header ────────────────────────────────────────────────────────
         gr.Markdown(
@@ -482,6 +740,12 @@ def build_ui():
                         interactive=False,
                         elem_id="draft_box",
                     )
+                    key_info_box = gr.Textbox(
+                        label="Key info for regeneration (optional)",
+                        placeholder='e.g. "Confirmed new date: April 5 at 3 PM · Dr. Smith · bring health card"',
+                        lines=2,
+                    )
+                    regen_btn = gr.Button("🔄  Regenerate Draft from Key Info", variant="secondary", size="sm")
                     with gr.Row():
                         approve_btn = gr.Button("✅  Approve Draft", variant="primary")
                         edit_btn    = gr.Button("✏️  Edit Draft", variant="secondary")
@@ -505,8 +769,20 @@ def build_ui():
 
         # ── Event handlers ────────────────────────────────────────────────
 
-        def on_submit(message: str, logged_in_patient: str):
+        # Keywords that suggest an appointment-management request (not a health Q&A).
+        # Used to decide whether to prepend the accumulated patient context.
+        _APPT_KW = {
+            "reschedule", "cancel", "appointment", "blood work", "blood test",
+            "mri", "ct scan", "ultrasound", "prep", "preparation", "postpone",
+            # Procedure names also treated as appointment-related so they are not
+            # accidentally accumulated into the health conversation context.
+            "echocardiogram", "colonoscopy", "mammogram", "x-ray", "xray",
+        }
+
+        def on_submit(message: str, logged_in_patient: str, patient_context: str):
             """First pass: run workflow until interrupt or completion."""
+            patient_context = (patient_context or "").strip()
+
             if not message.strip():
                 return (
                     gr.update(), gr.update(),
@@ -516,11 +792,41 @@ def build_ui():
                     "", "", "",
                     gr.update(value="", visible=False),   # need_info_md
                     gr.update(value="", visible=False),   # escalation_alert_md
+                    patient_context,                       # patient_context_state unchanged
                 )
 
-            run_id, trace, draft, needs_hitl, direct_resp = _run_first_pass(
-                message, patient_name=logged_in_patient
+            # Prepend accumulated health context when the message looks like a
+            # health question (not an appointment-management request).
+            msg_lower = message.lower()
+            is_appt_msg = any(kw in msg_lower for kw in _APPT_KW)
+            enriched_message = (
+                message if (is_appt_msg or not patient_context)
+                else f"[Patient conversation context: {patient_context}]\n{message}"
             )
+
+            try:
+                run_id, trace, draft, needs_hitl, direct_resp = _run_first_pass(
+                    enriched_message, patient_name=logged_in_patient
+                )
+            except Exception as _exc:
+                print(f"  [on_submit] Unhandled exception: {_exc}")
+                print(traceback.format_exc())
+                err_msg = (
+                    "⚠️ **Something went wrong while processing your request.**\n\n"
+                    "This may be a temporary network issue. Please try again in a moment.\n\n"
+                    "If the problem persists, contact us at (902) 555-0000 or "
+                    "scheduling@halifaxmedical.example.com."
+                )
+                return (
+                    "", "", "",
+                    gr.update(visible=False), "",
+                    gr.update(visible=False), gr.update(visible=False),
+                    "", "", "⚠️ **Error**",
+                    gr.update(value=err_msg, visible=True),
+                    gr.update(value="", visible=False),
+                    patient_context,                       # patient_context_state unchanged
+                )
+
             last   = _registry.get(run_id, {}).get("last", {})
             status = last.get("status", "")
             intent = last.get("intent", "")
@@ -530,18 +836,17 @@ def build_ui():
                     run_id, trace,
                     "",                              # trace_box hidden until after login
                     gr.update(visible=True),         # login_panel
-                    message,                         # pending_msg_state
+                    message,                         # pending_msg_state (original message)
                     gr.update(visible=False),        # hitl_panel
                     gr.update(visible=False),        # edit_panel
                     "", "",
                     "🔐 **Login required to cancel or reschedule.**",
                     gr.update(value="", visible=False),   # need_info_md
                     gr.update(value="", visible=False),   # escalation_alert_md
+                    patient_context,                       # patient_context_state unchanged
                 )
 
             if needs_hitl and status == "ESCALATE":
-                # Patient response is already in final_response (auto-sent, no approval needed).
-                # Staff sees a separate action checklist in the HITL panel for acknowledgement.
                 patient_msg = last.get("final_response", "")
                 alert_text = (
                     "🚨 **PATIENT IN DANGER — IMMEDIATE ACTION REQUIRED**\n\n"
@@ -555,10 +860,11 @@ def build_ui():
                     "",                              # pending_msg_state
                     gr.update(visible=True),         # hitl_panel
                     gr.update(visible=False),        # edit_panel
-                    draft, "",                       # draft = staff alert checklist
+                    draft, "",
                     "🚨 **ESCALATION — Awaiting staff acknowledgement**",
-                    gr.update(value=patient_msg, visible=True),   # need_info_md: patient-facing msg
-                    gr.update(value=alert_text, visible=True),    # escalation_alert_md: staff banner
+                    gr.update(value=patient_msg, visible=True),
+                    gr.update(value=alert_text, visible=True),
+                    patient_context,                       # patient_context_state unchanged
                 )
 
             if needs_hitl:
@@ -570,65 +876,76 @@ def build_ui():
                     gr.update(visible=False),        # edit_panel
                     draft, "",
                     "⏳ **Waiting for human review…**",
-                    gr.update(value="", visible=False),   # need_info_md
-                    gr.update(value="", visible=False),   # escalation_alert_md
+                    gr.update(value="", visible=False),
+                    gr.update(value="", visible=False),
+                    patient_context,                       # patient_context_state unchanged
                 )
 
             emoji = {"ESCALATE": "🚨", "NEED_INFO": "❓", "READY": "✅"}.get(status, "ℹ️")
 
             if status == "NEED_INFO":
-                # Show the NEED_INFO prompt inline above the input box
                 return (
                     run_id, trace, trace,
-                    gr.update(visible=False),        # login_panel
-                    "",                              # pending_msg_state
-                    gr.update(visible=False),        # hitl_panel
-                    gr.update(visible=False),        # edit_panel
-                    "", "",                          # draft_box, final_box empty
-                    f"❓ **Status: NEED_INFO**",
-                    gr.update(value=direct_resp, visible=True),   # need_info_md shown
-                    gr.update(value="", visible=False),           # escalation_alert_md
+                    gr.update(visible=False),
+                    "",
+                    gr.update(visible=False),
+                    gr.update(visible=False),
+                    "", "",
+                    "❓ **Status: NEED_INFO**",
+                    gr.update(value=direct_resp, visible=True),
+                    gr.update(value="", visible=False),
+                    patient_context,                       # patient_context_state unchanged
                 )
 
             if intent == "prep_instructions":
-                # Prep instructions: no HITL, show inline above the input box
                 return (
                     run_id, trace, trace,
-                    gr.update(visible=False),        # login_panel
-                    "",                              # pending_msg_state
-                    gr.update(visible=False),        # hitl_panel
-                    gr.update(visible=False),        # edit_panel
-                    "", "",                          # draft_box, final_box empty
-                    f"ℹ️ **Preparation Instructions**",
-                    gr.update(value=direct_resp, visible=True),   # need_info_md shown
-                    gr.update(value="", visible=False),           # escalation_alert_md
+                    gr.update(visible=False),
+                    "",
+                    gr.update(visible=False),
+                    gr.update(visible=False),
+                    "", "",
+                    "ℹ️ **Preparation Instructions**",
+                    gr.update(value=direct_resp, visible=True),
+                    gr.update(value="", visible=False),
+                    patient_context,                       # patient_context_state unchanged
                 )
 
             if intent == "unknown":
-                # General Q&A (health info / clinic questions): no HITL,
-                # show answer inline in the patient panel — not in the hospital HITL panel.
+                # General Q&A — accumulate this message into patient context
+                # (capped at 500 chars so it stays manageable across the session).
+                # Only accumulate pure health messages; skip messages that reference
+                # appointment procedure names so they don't bleed into subsequent
+                # health Q&A responses.
+                if not is_appt_msg:
+                    new_context = (patient_context + " | " + message).strip(" |")
+                    new_context = new_context[-500:]
+                else:
+                    new_context = patient_context
                 return (
                     run_id, trace, trace,
-                    gr.update(visible=False),        # login_panel
-                    "",                              # pending_msg_state
-                    gr.update(visible=False),        # hitl_panel
-                    gr.update(visible=False),        # edit_panel
-                    "", "",                          # draft_box, final_box empty
-                    f"ℹ️ **General Q&A**",
-                    gr.update(value=direct_resp, visible=True),   # need_info_md shown
-                    gr.update(value="", visible=False),           # escalation_alert_md
+                    gr.update(visible=False),
+                    "",
+                    gr.update(visible=False),
+                    gr.update(visible=False),
+                    "", "",
+                    "ℹ️ **General Q&A**",
+                    gr.update(value=direct_resp, visible=True),
+                    gr.update(value="", visible=False),
+                    new_context,                           # patient_context_state updated
                 )
 
             return (
                 run_id, trace, trace,
-                gr.update(visible=False),            # login_panel
-                "",                                  # pending_msg_state
-                gr.update(visible=False),            # hitl_panel
-                gr.update(visible=False),            # edit_panel
+                gr.update(visible=False),
+                "",
+                gr.update(visible=False),
+                gr.update(visible=False),
                 "", direct_resp,
                 f"{emoji} **Status: {status}**",
-                gr.update(value="", visible=False),  # need_info_md hidden
-                gr.update(value="", visible=False),  # escalation_alert_md
+                gr.update(value="", visible=False),
+                gr.update(value="", visible=False),
+                patient_context,                           # patient_context_state unchanged
             )
 
         def on_login(username: str, password: str,
@@ -732,6 +1049,7 @@ def build_ui():
                 "",                                   # status_display
                 gr.update(value="", visible=False),   # need_info_md
                 gr.update(value="", visible=False),   # escalation_alert_md
+                "",                                   # patient_context_state
             )
 
         def on_approve(run_id: str, trace: str, logged_in_patient: str):
@@ -815,7 +1133,12 @@ def build_ui():
                     break
 
             elif intent == "reschedule":
-                new_date = str(action_result.get("new_date", "")).strip()
+                # Prefer staff-confirmed date (set by _regenerate_draft) over
+                # the originally computed estimate stored in action_result.
+                new_date = (
+                    entry.get("confirmed_new_date")
+                    or str(action_result.get("new_date", ""))
+                ).strip()
                 if new_date and new_date.lower() not in ("", "a date of your choice"):
                     date_part, time_part = _split_date_time(new_date)
                     for apt in data["appointments"]:
@@ -846,16 +1169,17 @@ def build_ui():
             hitl_panel, edit_panel,
             draft_box, final_box, status_display,
             need_info_md, escalation_alert_md,
+            patient_context_state,
         ]
 
         submit_btn.click(
             fn=on_submit,
-            inputs=[msg_input, logged_in_patient_state],
+            inputs=[msg_input, logged_in_patient_state, patient_context_state],
             outputs=_submit_outputs,
         )
         msg_input.submit(
             fn=on_submit,
-            inputs=[msg_input, logged_in_patient_state],
+            inputs=[msg_input, logged_in_patient_state, patient_context_state],
             outputs=_submit_outputs,
         )
 
@@ -894,6 +1218,7 @@ def build_ui():
                 trace_box, hitl_panel, edit_panel,
                 draft_box, final_box, status_display,
                 need_info_md, escalation_alert_md,
+                patient_context_state,
             ],
         )
 
@@ -908,6 +1233,12 @@ def build_ui():
             fn=on_approve,
             inputs=[run_id_state, trace_state, logged_in_patient_state],
             outputs=_hitl_outputs,
+        )
+
+        regen_btn.click(
+            fn=_regenerate_draft,
+            inputs=[run_id_state, key_info_box],
+            outputs=[draft_box, key_info_box],
         )
 
         edit_btn.click(

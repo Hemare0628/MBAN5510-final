@@ -152,9 +152,12 @@ def _route_after_identity(state: AppointmentState) -> str:
 def _route_after_draft(state: AppointmentState) -> str:
     """
     After draft_generation:
-    - prep_instructions intent → finalize directly (no HITL; factual info, not an action)
-    - reschedule / cancel     → human_review (HITL required for irreversible actions)
+    - action failed (not found)  → END directly (NEED_INFO already set; nothing to approve)
+    - prep_instructions intent   → finalize directly (no HITL; factual info, not an action)
+    - reschedule / cancel        → human_review (HITL required for irreversible actions)
     """
+    if not (state.get("action_result") or {}).get("success", True):
+        return END
     if state.get("intent") == "prep_instructions":
         return "finalize"
     return "human_review"
@@ -274,6 +277,7 @@ def build_workflow():
         {
             "human_review": "human_review",
             "finalize":     "finalize",
+            END:            END,            # appointment not found → skip HITL
         },
     )
     builder.add_edge("human_review", "finalize")

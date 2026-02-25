@@ -53,11 +53,23 @@ def _build_user_prompt(state: dict) -> str:
     patient = state.get("patient_name") or result.get("patient_name", "")
 
     if intent == "reschedule":
+        # Detect "one month later" case: date is approximate, staff must confirm.
+        is_approx = str(state.get("preferred_date", "")).strip().upper() == "ONE_MONTH_LATER"
+        if is_approx:
+            instruction = (
+                "Write a confirmation response for the reschedule.\n"
+                "IMPORTANT: The patient asked to reschedule 'one month later' — the date shown "
+                "is a computed estimate. Phrase the draft as TENTATIVE: use wording like "
+                "'tentatively rescheduled' and end with exactly this sentence: "
+                "'Our scheduling team will confirm the final date and time with you shortly.'"
+            )
+        else:
+            instruction = "Write a confirmation response for the reschedule."
         return (
             f"Patient name: {patient or 'the patient'}\n"
             f"Action: Reschedule appointment\n"
             f"Details: {json.dumps(result, indent=2)}\n\n"
-            "Write a confirmation response for the reschedule."
+            f"{instruction}"
         )
     elif intent == "cancel":
         return (
@@ -88,6 +100,33 @@ def _build_user_prompt(state: dict) -> str:
 def draft_generation_node(state: dict) -> dict:
     """LangGraph node: generate a draft patient response using the LLM."""
     _limiter.check(state)
+
+    # ── Short-circuit: action failed (appointment type not found for this patient) ──
+    result = state.get("action_result") or {}
+    if result.get("success") is False:
+        error   = result.get("error", "Appointment not found.")
+        patient = state.get("patient_name") or result.get("patient_name", "")
+        intent  = state.get("intent", "unknown")
+        action_word = "reschedule" if intent == "reschedule" else "cancel"
+        greeting    = f"Hi **{patient}**,\n\n" if patient else ""
+        draft = (
+            f"{greeting}We were unable to **{action_word}** your appointment.\n\n"
+            f"{error}\n\n"
+            "Please check your active appointments in the panel on the left, "
+            "or contact us at **(902) 555-0000** / "
+            "scheduling@halifaxmedical.example.com for assistance."
+        )
+        print(f"  [DraftGeneration] action_result.success=False — skipping LLM.")
+        return {
+            "draft_response": draft,
+            "final_response": draft,
+            "status":         "NEED_INFO",
+            "route_path":     ["draft_generation"],
+            **_limiter.increment(state),
+            "messages": state.get("messages", []) + [
+                {"role": "assistant", "content": f"[NOT FOUND] {draft}"},
+            ],
+        }
 
     user_prompt = _build_user_prompt(state)
 

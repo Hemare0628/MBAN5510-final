@@ -20,6 +20,9 @@ action_result, appointment_id, appointment_type, patient_name,
 tool_call_count, route_path, messages
 """
 
+import calendar as _cal
+from datetime import date as _date_cls
+
 from src.middleware.limits import ToolCallLimitMiddleware
 from src.middleware.retry import ToolRetryMiddleware
 from src.tools.appointment_tools import (
@@ -31,6 +34,28 @@ from src.tools.appointment_tools import (
 
 _tool_limiter = ToolCallLimitMiddleware(max_calls=20)
 _tool_retry   = ToolRetryMiddleware(max_retries=2, base_delay=0.5)
+
+
+def _one_month_after(iso_date: str) -> str:
+    """
+    Return the date exactly one calendar month after *iso_date*, preserving
+    the day number (clamped to the last day of the target month).
+
+    Used to handle "one month later" / "a month from now" which is relative
+    to the **appointment's current date**, not today's date.
+
+    Example:
+        iso_date = "2026-03-15"  →  "2026-04-15"
+        iso_date = "2026-01-31"  →  "2026-02-28"  (Feb has no 31st)
+    """
+    try:
+        d = _date_cls.fromisoformat(iso_date)
+    except (ValueError, TypeError):
+        return iso_date  # can't parse → leave unchanged
+    nm_month = d.month % 12 + 1
+    nm_year  = d.year + (1 if d.month == 12 else 0)
+    nm_day   = min(d.day, _cal.monthrange(nm_year, nm_month)[1])
+    return f"{nm_year}-{nm_month:02d}-{nm_day:02d}"
 
 
 # ---------------------------------------------------------------------------
@@ -70,9 +95,18 @@ def reschedule_node(state: dict) -> dict:
         apt_type = state.get("appointment_type") or (
             matched_item["type"] if matched_item else None
         )
+        # Resolve preferred_date.
+        # "ONE_MONTH_LATER" sentinel → patient said "one month later / 一个月后",
+        # which is relative to the appointment's current date (not today).
+        preferred = state.get("preferred_date") or ""
+        if preferred.strip().upper() == "ONE_MONTH_LATER":
+            old_date = (matched_item.get("date") if matched_item else None) or apt.get("date", "")
+            preferred = _one_month_after(old_date)
+            print(f"  [RescheduleNode] 'one month later' → computed from appointment date "
+                  f"{old_date} → {preferred}")
         return reschedule_appointment(
             apt["id"],
-            new_date=state.get("preferred_date"),
+            new_date=preferred or None,
             appointment_type=apt_type,
         )
 

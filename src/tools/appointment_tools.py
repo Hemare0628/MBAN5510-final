@@ -59,14 +59,48 @@ def _items_summary(items: List[dict]) -> str:
     return ", ".join(f"{it['type']} ({it['time']})" for it in items)
 
 
+# ---------------------------------------------------------------------------
+# Synonym mapping for appointment type matching
+# Handles common patient phrasings that differ from stored type names.
+# ---------------------------------------------------------------------------
+_TYPE_SYNONYMS: Dict[str, List[str]] = {
+    "blood work": ["blood test", "blood draw", "blood panel", "blood lab", "lab work", "blood exam"],
+    "mri":        ["mri scan", "magnetic resonance", "mri imaging"],
+    "ct scan":    ["cat scan", "computed tomography", "ct imaging"],
+    "ultrasound": ["sonogram", "sonography", "ultrasound scan", "echo"],
+}
+
+
+def _type_matches(query: str, item: dict) -> bool:
+    """
+    Check whether a query type string matches an appointment item.
+
+    Handles:
+      - Direct bidirectional substring match
+      - Synonym mapping  (e.g. "blood test" → matches "Blood Work" items)
+    """
+    q = query.lower().strip()
+    item_type = item.get("type", "").lower()
+    item_desc = item.get("description", "").lower()
+
+    if q in item_type or item_type in q or q in item_desc:
+        return True
+
+    for canonical, synonyms in _TYPE_SYNONYMS.items():
+        if canonical in item_type:
+            if q == canonical or any(syn in q or q in syn for syn in synonyms):
+                return True
+
+    return False
+
+
 def _find_item_by_type(
     appointments: List[dict], apt_type: str
 ) -> Tuple[Optional[dict], Optional[dict]]:
-    """Return (appointment, item) for the first item matching apt_type."""
+    """Return (appointment, item) for the first item matching apt_type (synonym-aware)."""
     for apt in appointments:
         for item in apt.get("items", []):
-            if apt_type.lower() in item["type"].lower() or \
-               apt_type.lower() in item["description"].lower():
+            if _type_matches(apt_type, item):
                 return apt, item
     return None, None
 
@@ -108,28 +142,60 @@ def look_up_appointment(
         for apt in appointments:
             if apt["id"].upper() == appointment_id.upper():
                 if appointment_type:
-                    # Try to match a specific item within this appointment
+                    # Use synonym-aware matching (e.g. "blood test" → "Blood Work")
                     for item in apt.get("items", []):
-                        if appointment_type.lower() in item["type"].lower() or \
-                           appointment_type.lower() in item["description"].lower():
+                        if _type_matches(appointment_type, item):
                             return {"found": True, "appointment": apt, "matched_item": item}
-                # No type given (or type not matched) → whole appointment
+                    # Type specified but not found in this appointment → hard stop
+                    return {
+                        "found": False,
+                        "error": (
+                            f"No {appointment_type} item found in appointment {appointment_id}. "
+                            f"Available procedures: "
+                            + ", ".join(it["type"] for it in apt.get("items", []))
+                            + "."
+                        ),
+                    }
+                # No type given → whole appointment
                 return {"found": True, "appointment": apt, "matched_item": None}
 
     # 3. Patient name
     if patient_name:
-        matches = [a for a in appointments
-                   if patient_name.lower() in a["patient_name"].lower()]
-        if matches:
-            return {"found": True, "appointment": matches[0], "matched_item": None}
+        patient_apts = [a for a in appointments
+                        if patient_name.lower() in a["patient_name"].lower()]
+        if patient_apts:
+            if appointment_type:
+                # Narrow to the specific item type within the patient's appointments.
+                for apt in patient_apts:
+                    for item in apt.get("items", []):
+                        if _type_matches(appointment_type, item):
+                            return {"found": True, "appointment": apt, "matched_item": item}
+                # Type was specified but not found for this patient → hard stop.
+                # Do NOT fall through to the default (that would operate on the
+                # wrong appointment / items).
+                return {
+                    "found": False,
+                    "error": (
+                        f"No {appointment_type} appointment found for {patient_name}. "
+                        f"Available procedures: "
+                        + ", ".join(
+                            it["type"]
+                            for apt in patient_apts
+                            for it in apt.get("items", [])
+                        ) + "."
+                    ),
+                }
+            # No type given → return whole first appointment
+            return {"found": True, "appointment": patient_apts[0], "matched_item": None}
 
-    # 4. Appointment type — find first item with matching type
+    # 4. Appointment type only (no patient_name)
     if appointment_type:
         apt, item = _find_item_by_type(appointments, appointment_type)
         if apt:
             return {"found": True, "appointment": apt, "matched_item": item}
+        return {"found": False, "error": f"No {appointment_type} appointment found."}
 
-    # 5. Default: first scheduled appointment
+    # 5. Default: first scheduled appointment (only when no criteria given)
     scheduled = [a for a in appointments if a["status"] == "scheduled"]
     if scheduled:
         return {"found": True, "appointment": scheduled[0], "matched_item": None}

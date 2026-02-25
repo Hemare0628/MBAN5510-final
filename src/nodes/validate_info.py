@@ -81,6 +81,9 @@ def _clean_pref_date(value) -> "str | None":
     """Accept only strings that look like a real date/time reference."""
     if not value:
         return None
+    # Sentinel emitted by intent_detection when patient says "one month later"
+    if str(value).strip().upper() == "ONE_MONTH_LATER":
+        return value
     v = value.lower()
     if any(c.isdigit() for c in v):         # contains a number → real date
         return value

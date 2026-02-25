@@ -17,6 +17,8 @@ model_call_count, route_path, messages
 """
 
 import json
+import re
+from datetime import date as _date, timedelta as _timedelta
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -145,10 +147,35 @@ def intent_detection_node(state: dict) -> dict:
             **_limiter.increment(state),
         }
 
+    # Build dynamic date-resolution section so the LLM can convert
+    # relative expressions ("next month", "next Tuesday") to ISO dates.
+    today = _date.today()
+    today_str = today.strftime("%Y-%m-%d")
+    today_long = today.strftime("%A, %B %d, %Y")
+    # Example: "next month" = same day in the following calendar month
+    import calendar as _cal
+    nm_month = today.month % 12 + 1
+    nm_year  = today.year + (1 if today.month == 12 else 0)
+    nm_day   = min(today.day, _cal.monthrange(nm_year, nm_month)[1])
+    next_month_iso = f"{nm_year}-{nm_month:02d}-{nm_day:02d}"
+
+    date_section = (
+        f"\n━━━ DATE RESOLUTION (apply to preferred_date) ━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"TODAY: {today_str} ({today_long})\n\n"
+        f"Convert any relative date expression to ISO YYYY-MM-DD format:\n"
+        f'  "next month"                         → {next_month_iso} (same day of month, next calendar month from TODAY)\n'
+        f'  "one month later" / "a month from now" / "一个月后" → "ONE_MONTH_LATER" (relative to appointment date, resolved at reschedule time)\n'
+        f'  "next [weekday]"                     → the nearest future [weekday] after today\n'
+        f'  "[Month] [Day]"                      → {today.year}-MM-DD (current year unless stated)\n'
+        f'  "in [N] weeks/days"                  → exact calculated date from today\n'
+        f'  "ASAP" / "soon"                      → null  (no concrete date)\n'
+        f"  Already ISO format                   → return unchanged\n"
+    )
+
     @_retry.wrap
     def call_llm():
         return _llm.invoke([
-            SystemMessage(content=_SYSTEM_PROMPT),
+            SystemMessage(content=_SYSTEM_PROMPT + date_section),
             HumanMessage(content=message),
         ])
 
@@ -167,6 +194,22 @@ def intent_detection_node(state: dict) -> dict:
         }
 
     intent = result.get("intent", "unknown")
+
+    # ── Override preferred_date for "one month later" expressions ───────────
+    # The LLM tends to compute this relative to today rather than the
+    # appointment date.  Detect the phrase in the raw message and force the
+    # sentinel "ONE_MONTH_LATER" so reschedule_node can resolve it correctly
+    # against the appointment's actual date.
+    _ONE_MONTH_LATER_RE = re.compile(
+        r'\b(one|1|a)\s+month\s+(later|from\s+now|after\b|后)\b'
+        r'|一个月后',
+        re.IGNORECASE,
+    )
+    preferred_date = result.get("preferred_date")
+    if intent == "reschedule" and _ONE_MONTH_LATER_RE.search(message):
+        preferred_date = "ONE_MONTH_LATER"
+        print("  [IntentDetection] 'one month later' phrase detected → preferred_date=ONE_MONTH_LATER")
+
     print(
         f"  [IntentDetection] intent={intent!r}  "
         f"type={result.get('appointment_type')!r}  "
@@ -181,7 +224,7 @@ def intent_detection_node(state: dict) -> dict:
         "item_id":          result.get("item_id"),
         "appointment_type": result.get("appointment_type"),
         "patient_name":     result.get("patient_name"),
-        "preferred_date":   result.get("preferred_date"),
+        "preferred_date":   preferred_date,
         "route_path":       ["intent_detect"],
         **_limiter.increment(state),
         "messages": state.get("messages", []) + [

@@ -89,18 +89,17 @@ def _fetch_page_text(url: str) -> str:
     try:
         r = requests.get(url, headers=_UA, timeout=_TIMEOUT)
         r.raise_for_status()
+        soup = BeautifulSoup(r.text, "html.parser")
+        main = (
+            soup.find("main")
+            or soup.find("div", {"id": "mplus-content"})
+            or soup.body
+        )
+        text = main.get_text("\n", strip=True) if main else soup.get_text("\n", strip=True)
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        return "\n".join(lines)
     except Exception:
         return ""
-
-    soup = BeautifulSoup(r.text, "html.parser")
-    main = (
-        soup.find("main")
-        or soup.find("div", {"id": "mplus-content"})
-        or soup.body
-    )
-    text = main.get_text("\n", strip=True) if main else soup.get_text("\n", strip=True)
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -133,7 +132,7 @@ def _keyword_compress(
     max_total_chars: int = 2500,
 ) -> List[Dict]:
     """Keep only keyword-relevant lines; stop when total length exceeds limit."""
-    q_words = [w for w in re.split(r"[^a-zA-Z0-9]+", query.lower()) if len(w) >= 4]
+    q_words = [w for w in re.split(r"[^a-zA-Z0-9]+", query.lower()) if len(w) >= 3]
     compressed: List[Dict] = []
     total = 0
 
